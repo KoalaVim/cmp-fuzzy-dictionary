@@ -3,6 +3,8 @@ local uv = vim.uv or vim.loop
 local bit = require('bit')
 
 local MASK_CHUNK = 20000
+-- Words scanned per event-loop tick while matching, so typing never waits on it
+local MATCH_CHUNK = 15000
 
 local defaults = {
 	paths = {},
@@ -86,23 +88,93 @@ function source:_build_masks(from)
 	end
 end
 
--- Every fuzzy match of a pattern contains its letters, so skip words without them
-function source:_candidates(pattern)
-	-- Matches of a longer pattern are a subset of the matches of its prefix
-	local cache = self.cache
-	if cache and #pattern >= #cache.pattern and pattern:sub(1, #cache.pattern) == cache.pattern then
-		return cache.words
-	end
-	local need = letter_mask(pattern)
-	local words, masks = self.words, self.masks
-	local candidates = {}
-	for i = 1, #words do
-		local mask = masks[i]
-		if mask == nil or bit.band(mask, need) == need then
-			candidates[#candidates + 1] = words[i]
+-- Calls step(from, to) over 1..total in slices, one per event-loop tick, then done();
+-- stops early (without done) once stale() says a newer request took over
+local function in_slices(total, step, stale, done)
+	local function slice(from)
+		if stale() then
+			return
+		end
+		local to = math.min(from + MATCH_CHUNK - 1, total)
+		step(from, to)
+		if to < total then
+			vim.schedule(function()
+				slice(to + 1)
+			end)
+		else
+			done()
 		end
 	end
-	return candidates
+	vim.schedule(function()
+		slice(1)
+	end)
+end
+
+-- Equal scores are common: prefer short words, then the alphabet
+local function better(a, b)
+	if a.score ~= b.score then
+		return a.score > b.score
+	end
+	if #a.word ~= #b.word then
+		return #a.word < #b.word
+	end
+	return a.word:lower() < b.word:lower()
+end
+
+-- Keeps the best `size` unique words, sorted, in `top`
+local function keep_best(top, size, candidate)
+	if #top == size and not better(candidate, top[size]) then
+		return
+	end
+	for _, kept in ipairs(top) do
+		if kept.word == candidate.word then
+			return
+		end
+	end
+	local at = #top + 1
+	while at > 1 and better(candidate, top[at - 1]) do
+		at = at - 1
+	end
+	table.insert(top, at, candidate)
+	top[size + 1] = nil
+end
+
+-- Every fuzzy match of a pattern contains its letters, so words without them are skipped.
+-- Matches of a longer pattern are a subset of the matches of its prefix, so those are reused.
+-- done(top, matched): the best max_items matches, and every matched word (unordered)
+function source:_match(pattern, stale, done)
+	local cache = self.cache
+	local pool, masks, need
+	if cache and #pattern >= #cache.pattern and pattern:sub(1, #cache.pattern) == cache.pattern then
+		pool = cache.words
+	else
+		pool, masks, need = self.words, self.masks, letter_mask(pattern)
+	end
+	local size = self.opts.max_items
+	local matcher = backends.get(self.opts.fuzzy_backend)
+	local top, matched = {}, {}
+	in_slices(
+		#pool,
+		function(from, to)
+			local candidates = {}
+			for i = from, to do
+				local mask = masks and masks[i]
+				if not masks or mask == nil or bit.band(mask, need) == need then
+					candidates[#candidates + 1] = pool[i]
+				end
+			end
+			for _, result in ipairs(matcher:filter(pattern, candidates, self.opts.fuzzy_extra_arg)) do
+				matched[#matched + 1] = result[1]
+				if size > 0 then
+					keep_best(top, size, { word = result[1], score = result[3] })
+				end
+			end
+		end,
+		stale,
+		function()
+			done(top, matched)
+		end
+	)
 end
 
 function source.get_keyword_pattern()
@@ -119,40 +191,27 @@ function source:complete(params, callback)
 
 	self.generation = self.generation + 1
 	local generation = self.generation
-	vim.schedule(function()
+	local function stale()
 		-- A newer keystroke already asked again
 		if generation ~= self.generation then
 			callback({ items = {}, isIncomplete = true })
-			return
+			return true
 		end
+	end
 
-		local matcher = backends.get(self.opts.fuzzy_backend)
-		local matches = matcher:filter(pattern, self:_candidates(pattern), self.opts.fuzzy_extra_arg)
-
-		-- Sorted by score already: keep the best unique words
-		local matched = {}
+	self:_match(pattern, stale, function(top, matched)
 		local completions = {}
-		local set = {}
-		for _, result in ipairs(matches) do
-			local word = result[1]
-			matched[#matched + 1] = word
-			if #completions < self.opts.max_items and set[word] == nil then
-				set[word] = true
-				completions[#completions + 1] = {
-					label = word,
-					filterText = pattern,
-					sortText = word,
-					data = { score = result[3] },
-					dup = 0,
-				}
-			end
+		for _, match in ipairs(top) do
+			completions[#completions + 1] = {
+				label = match.word,
+				filterText = pattern,
+				sortText = match.word,
+				data = { score = match.score },
+				dup = 0,
+			}
 		end
 		self.cache = { pattern = pattern, words = matched }
-
-		callback({
-			items = completions,
-			isIncomplete = true,
-		})
+		callback({ items = completions, isIncomplete = true })
 	end)
 end
 
